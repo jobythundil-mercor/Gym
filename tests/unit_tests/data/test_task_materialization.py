@@ -1,7 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import hashlib
 import json
+import re
+import warnings
 from copy import deepcopy
 
 import pytest
@@ -12,7 +15,7 @@ from nemo_gym.config.global_config import TASKSET_STAMP_KEY_NAME, GlobalConfigDi
 from nemo_gym.core.episode_types import EpisodeId
 from nemo_gym.data.dataset_preparation import TrainDataProcessor
 from nemo_gym.data.task_data import TaskDataValidator
-from nemo_gym.data.task_materialization import flat_row_task_id, materialize_task
+from nemo_gym.data.task_materialization import TaskIdCheck, flat_row_task_id, materialize_task, prompt_task_id
 from nemo_gym.rollouts.rollout_collection import (
     RolloutCollectionConfig,
     RolloutCollectionHelper,
@@ -43,6 +46,149 @@ def test_identity_precedence_and_prompt_edit_stability(identity: dict[str, JsonV
     assert flat_row_task_id(row, task_index=5) == expected
 
 
+def test_a_taskset_row_without_an_id_is_named_by_its_prompt_not_its_position() -> None:
+    """The ID is the first 16 hex digits of the SHA-256 of the prompt as canonical JSON. Only the prompt counts: the
+    row's position, its key order and its answer key do not change the ID; editing the prompt does."""
+    prompt = [{"role": "user", "content": "What is 2+2?"}]
+    row = {"responses_create_params": {"input": prompt, "temperature": 0.0}, "verifier_metadata": {"answer": "4"}}
+    expected = hashlib.sha256(b'[{"content":"What is 2+2?","role":"user"}]').hexdigest()[:16]
+
+    # Collation names the row before rollout collection gives it a position, and its result names the same task.
+    assert flat_row_task_id(row) == prompt_task_id(row) == materialize_task(row, taskset="t")["task_id"]["task_id"]
+    assert prompt_task_id(row) == expected
+    collected = row | {TASKSET_STAMP_KEY_NAME: "t", "_ng_task_index": 7}
+    assert flat_row_task_id(collected) == expected
+    fixed_answer = collected | {"verifier_metadata": {"answer": "four"}, "_ng_task_index": 3}
+    assert flat_row_task_id(fixed_answer) == expected
+    reordered = {"responses_create_params": {"input": [{"content": "What is 2+2?", "role": "user"}]}}
+    assert flat_row_task_id(reordered) == expected
+    assert flat_row_task_id({"responses_create_params": {"input": "What is 3+3?"}}) != expected
+
+
+def test_a_row_without_an_id_or_a_prompt_is_named_by_all_its_task_fields() -> None:
+    """A custom task input has no prompt to tell the question from the answer: every task field counts, routing and
+    `_ng_*` bookkeeping do not."""
+    row = {"scenario": "order", "user_profile": {"name": "Example"}}
+    expected = hashlib.sha256(b'{"scenario":"order","user_profile":{"name":"Example"}}').hexdigest()[:16]
+
+    assert prompt_task_id(row) is None
+    routed = row | {"task_source": "resources", "agent_ref": {"name": "agent"}, TASKSET_STAMP_KEY_NAME: "test"}
+    assert flat_row_task_id(routed) == materialize_task(routed, taskset="test")["task_id"]["task_id"] == expected
+    assert flat_row_task_id(row | {"scenario": "refund"}) != expected
+    # An empty prompt names no task: the row is named by its task fields, the empty prompt among them.
+    empty_prompt = row | {"responses_create_params": {"input": []}}
+    assert prompt_task_id(empty_prompt) is None
+    assert flat_row_task_id(empty_prompt) not in (
+        expected,
+        flat_row_task_id({"responses_create_params": {"input": []}}),
+    )
+    # With nothing to name it by, the row is refused rather than given an ID it would share with every such row.
+    with pytest.raises(ValueError, match="_ng_task_index, a prompt or task fields"):
+        flat_row_task_id({TASKSET_STAMP_KEY_NAME: "test", "task_source": "resources"})
+
+
+def test_a_row_outside_a_taskset_keeps_its_position() -> None:
+    """Nothing checks that the prompt of a row outside a taskset names one task, and seeded tasks often share one."""
+    seeds = [{"responses_create_params": {"input": "Solve this level."}, "seed": seed} for seed in (1, 2)]
+    collected = [row | {"_ng_task_index": index} for index, row in enumerate(seeds)]
+    assert [flat_row_task_id(row) for row in collected] == ["0", "1"]
+    assert (
+        flat_row_task_id(seeds[1], task_index=4)
+        == materialize_task(seeds[1], taskset="t", task_index=4)["task_id"]["task_id"]
+        == "4"
+    )
+    # The same rows in a taskset are named by their one prompt, which collation reports (below).
+    assert len({flat_row_task_id(row | {TASKSET_STAMP_KEY_NAME: "levels"}) for row in collected}) == 1
+
+
+def test_task_id_check_reports_different_rows_that_share_an_id() -> None:
+    """Copies of one row share their ID; two different rows with one prompt and no ID of their own are reported."""
+    check = TaskIdCheck()
+    same_prompt = {"responses_create_params": {"input": "What is 2+2?"}}
+    check.add(same_prompt | {"answer": "4", "task_source": "a"}, taskset="math", source="math.jsonl", line=1)
+    # A copy of the first row, routed by another instance: still the same task.
+    check.add(same_prompt | {"answer": "4", "task_source": "b"}, taskset="math", source="math.jsonl", line=2)
+    # The same prompt in another taskset is another task.
+    check.add(same_prompt | {"answer": "5"}, taskset="other", source="other.jsonl", line=1)
+    assert check.report() is None
+
+    check.add(same_prompt | {"answer": "5"}, taskset="math", source="math.jsonl", line=3)
+
+    task_id = prompt_task_id(same_prompt)
+    assert check.conflicts == [
+        f"taskset 'math': task ID '{task_id}' names different rows, math.jsonl line 1 and math.jsonl line 3"
+    ]
+    report = check.report()
+    assert report is not None and "give them a task_id" in report and check.conflicts[0] in report
+
+
+def test_task_id_check_compares_materialized_rows_by_their_task_input() -> None:
+    check = TaskIdCheck()
+    task = materialize_task({"task_id": "t", "responses_create_params": {"input": "x"}}, taskset="s")
+    check.add(task | {"_ng_task_index": 0}, taskset="s", source="s.jsonl", line=1)
+    check.add(task | {"_ng_task_index": 1}, taskset="s", source="s.jsonl", line=2)
+    assert check.report() is None
+    other = materialize_task({"task_id": "t", "responses_create_params": {"input": "y"}}, taskset="s")
+    check.add(other, taskset="s", source="s.jsonl", line=3)
+    assert check.conflicts == ["taskset 's': task ID 't' names different rows, s.jsonl line 1 and s.jsonl line 3"]
+    check.add({"task_id": {"taskset": "s"}, "task_input": {}}, taskset="s", source="s.jsonl", line=4)
+    assert check.missing == ["taskset 's': s.jsonl line 4 is an episode request without task_id.task_id"]
+
+
+@pytest.mark.parametrize("mode", ["example_validation", "train_preparation"])
+def test_collation_reports_two_tasks_of_a_taskset_with_one_prompt(tmp_path, mode) -> None:
+    """Rows without an ID of their own are named by their prompt; two tasks with one prompt cannot both keep it.
+
+    The PR gate (`example_validation`) refuses the collation; preparing data for a run warns and collates.
+    """
+    rows = [
+        {"responses_create_params": {"input": "What is 2+2?"}, "verifier_metadata": {"answer": "4"}},
+        {"responses_create_params": {"input": "What is 2+2?"}, "verifier_metadata": {"answer": "5"}},
+    ]
+    source = tmp_path / "source.jsonl"
+    source.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    dataset = {"name": "tasks", "type": "example", "jsonl_fpath": str(source), "taskset": "aime24"}
+    configs = GlobalConfigDictParser().filter_for_server_instance_configs(
+        OmegaConf.create(_resources_server("resources", [dataset]))
+    )
+
+    def collate():
+        return TrainDataProcessor()._collate_samples_single_type(
+            "example",
+            configs,
+            task_data_validation="off",
+            output_dir=tmp_path / "prepared",
+            task_id_check="error" if mode == "example_validation" else "warn",
+        )
+
+    expected = f"task ID '{prompt_task_id(rows[0])}' names different rows, {source} line 1 and {source} line 2"
+    if mode == "example_validation":
+        with pytest.raises(ValueError, match=re.escape(expected)):
+            collate()
+    else:
+        with pytest.warns(UserWarning, match=re.escape(expected)):
+            (path,) = collate()
+        assert len(path.read_text().splitlines()) == 2
+
+
+def test_collation_accepts_copies_of_one_task(tmp_path) -> None:
+    """A dataset's repeats and a prepared benchmark's saved copies are one task under one ID."""
+    row = {"responses_create_params": {"input": "What is 2+2?"}, "verifier_metadata": {"answer": "4"}}
+    source = tmp_path / "source.jsonl"
+    source.write_text(json.dumps(row) + "\n" + json.dumps(row) + "\n")
+    dataset = {"name": "tasks", "type": "example", "jsonl_fpath": str(source), "taskset": "aime24", "num_repeats": 3}
+    configs = GlobalConfigDictParser().filter_for_server_instance_configs(
+        OmegaConf.create(_resources_server("resources", [dataset]))
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        (path,) = TrainDataProcessor()._collate_samples_single_type(
+            "example", configs, task_data_validation="off", output_dir=tmp_path / "prepared", task_id_check="error"
+        )
+    assert len(path.read_text().splitlines()) == 6
+
+
 def test_conversion_preserves_model_and_verifier_fields_without_mutating_source() -> None:
     row = {
         "task_id": "task",
@@ -67,17 +213,6 @@ def test_conversion_preserves_model_and_verifier_fields_without_mutating_source(
         **{key: row[key] for key in ("task_id", "run_script", "verifier_metadata")},
     }
     assert row == original
-
-
-@pytest.mark.parametrize("index", [None, -1, True, "5"])
-def test_missing_identity_requires_valid_source_index(index: JsonValue) -> None:
-    with pytest.raises(ValueError, match="non-negative task_index"):
-        materialize_task({"_ng_task_index": index, "responses_create_params": {"input": "task"}}, taskset="test")
-
-
-def test_requires_identity_when_source_index_is_unavailable() -> None:
-    with pytest.raises(ValueError, match="task_index"):
-        materialize_task({"responses_create_params": {"input": "task"}}, taskset="test")
 
 
 def test_already_materialized_task_is_not_converted_twice() -> None:
@@ -152,7 +287,7 @@ def test_collation_routes_declared_taskset_without_rewriting_shared_source(tmp_p
     assert len(materialized) == len(flat) == 4
     assert materialized[0] == materialized[1]
     assert materialized[2] == materialized[3]
-    assert materialized[2]["task_id"]["task_id"] == "1"
+    assert materialized[2]["task_id"]["task_id"] == prompt_task_id(rows[1])
     assert "task_input" not in flat[0]
     assert flat[0]["task_source"] == "flat"
     assert source.read_bytes() == original
@@ -477,7 +612,7 @@ def test_custom_task_collation_metrics_validation_and_dispatch(tmp_path):
         "example", configs, task_data_validation="error", output_dir=tmp_path / "prepared", routed_tasksets={"custom"}
     )
     prepared = [json.loads(line) for line in path.read_text().splitlines()]
-    assert prepared == [{"task_id": {"taskset": "custom", "task_id": "0"}, "task_input": row}] * 2
+    assert prepared == [{"task_id": {"taskset": "custom", "task_id": flat_row_task_id(row)}, "task_input": row}] * 2
     validator = TaskDataValidator("external_custom", TypeAdapter(CustomTaskInput), str(path))
     validator.validate_row(0, prepared[0])
     assert validator.report.clean

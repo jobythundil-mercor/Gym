@@ -89,6 +89,7 @@ from nemo_gym.core.failure_records import FailureBoundary, FailureReport, Sandbo
 from nemo_gym.core.failure_transport import FailureReportRow
 from nemo_gym.core.responses_api_types import NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.core.typed_exceptions import NgFailureEvent, failure_report_for
+from nemo_gym.data.task_materialization import prompt_task_id
 from nemo_gym.eval.rollout_reverification import RolloutReverificationConfig, _is_judge_failure
 from nemo_gym.metrics.reward_profile import compute_aggregate_metrics, compute_subset_metrics
 from nemo_gym.models.token_capture.config import TokenCaptureConfig
@@ -15032,7 +15033,7 @@ class TestEnvironmentServerRouting:
     ) -> None:
         """Both the result and the failures-file row of a flat row whose dataset declares a taskset name its task.
 
-        The task is named as an episode result names it, ``{taskset, task_id}``: the row's own ID, else its task index.
+        The task is named as an episode result names it, ``{taskset, task_id}``: the row's own ID, else its prompt's hash.
         An ``_ng_task_id`` the agent echoes is dropped with the other collector keys and cannot replace it.
         """
         input_jsonl_fpath = tmp_path / "input.jsonl"
@@ -15077,7 +15078,8 @@ class TestEnvironmentServerRouting:
         assert record[task_id] == {"taskset": "aime24", "task_id": "p-1"}
         failures = [orjson.loads(line) for line in _failures_path_for(output_jsonl_fpath).read_bytes().splitlines()]
         assert failures and all(failure[NG_FAILURE_CLASS_KEY] is not None for failure in failures)
-        assert [failure[task_id] for failure in failures] == [{"taskset": "aime24", "task_id": "1"}] * len(failures)
+        named = {"taskset": "aime24", "task_id": prompt_task_id(rows[1])}
+        assert [failure[task_id] for failure in failures] == [named] * len(failures)
 
     def test_every_record_names_its_taskset_under_one_key(self) -> None:
         """An episode request's record copies `task_id.taskset`; a row with no taskset gets no name."""
@@ -15102,7 +15104,7 @@ class TestEnvironmentServerRouting:
     def test_every_record_of_a_taskset_names_its_task_as_an_episode_result_does(self) -> None:
         """A record of a dataset that declares a taskset names its task in ``_ng_task_id``: ``{taskset, task_id}``.
 
-        A flat row's ID is its own ``task_id``, ``problem_id`` or ``instance_id``, else its task index, the rule
+        A flat row's ID is its own ``task_id``, ``problem_id`` or ``instance_id``, else its prompt's hash, the rule
         collation gives an episode request. An episode result keeps the ID its Environment Server answered for; a
         failure that got no reply takes the episode request's. A row of a dataset without a taskset gets none.
         """
@@ -15111,9 +15113,10 @@ class TestEnvironmentServerRouting:
         task_id = nemo_gym.rollouts.rollout_collection.NG_TASK_ID_KEY
         identity = {TASK_INDEX_KEY_NAME: 3, ROLLOUT_INDEX_KEY_NAME: 0}
         answered = {"taskset": "swe_pro", "task_id": "answered"}
+        prompt = {"responses_create_params": {"input": "What is 2+2?"}}
         cases = {
             "flat with its own ID": ({TASKSET_STAMP_KEY_NAME: "aime24", "problem_id": "p-7"} | identity, {}),
-            "flat without one": ({TASKSET_STAMP_KEY_NAME: "aime24"} | identity, {}),
+            "flat without one": ({TASKSET_STAMP_KEY_NAME: "aime24"} | prompt | identity, {}),
             "episode result": (self._materialized_row() | identity, {task_id: answered}),
             "episode failure without a reply": (
                 self._materialized_row() | identity,
@@ -15128,7 +15131,7 @@ class TestEnvironmentServerRouting:
 
         assert records == {
             "flat with its own ID": {"taskset": "aime24", "task_id": "p-7"},
-            "flat without one": {"taskset": "aime24", "task_id": "3"},
+            "flat without one": {"taskset": "aime24", "task_id": prompt_task_id(prompt)},
             "episode result": answered,
             "episode failure without a reply": {"taskset": "swe_pro", "task_id": "instance"},
             "no taskset": None,

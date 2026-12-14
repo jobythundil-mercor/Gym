@@ -97,8 +97,8 @@ def build_eval_plan(
     """Turn prepared benchmark rows into a plan.
 
     A row is either flat or already materialized (a ``task_id`` of taskset and id, and a ``task_input``), as collation
-    accepts both. A flat row must carry its own id in one of ``TASK_ID_FIELDS``. Unlike collation, there is no
-    fallback to the row's position, because a position-based id names a different task once rows are reordered.
+    accepts both. A flat row must carry its own id in one of ``TASK_ID_FIELDS``: unlike collation, a plan does not
+    derive an id from the row's prompt.
     A materialized row's id and task input are used as written, and its digest is that of its ``task_input``.
     ``taskset`` is the dataset's declared taskset, or None when it declares none: flat rows then take the benchmark's
     name, and materialized rows keep the taskset they name.

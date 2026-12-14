@@ -1272,10 +1272,9 @@ def _record_task_id(row: Mapping[str, Any]) -> str | None:
         task_id = row["task_id"].get("task_id")
         return task_id if isinstance(task_id, str) and task_id else None
     try:
-        task_id = flat_row_task_id(row)
+        return flat_row_task_id(row)
     except ValueError:
         return None
-    return task_id or None
 
 
 @dataclass

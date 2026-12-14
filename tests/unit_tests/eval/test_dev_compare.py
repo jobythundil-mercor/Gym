@@ -301,7 +301,7 @@ class TestTaskKey:
     def test_a_run_without_ng_task_id_joins_on_the_key_both_runs_carry(self) -> None:
         """Flat rows that name their task in `_ng_task_id` still join a run whose rows do not, on their shared field.
 
-        The `_ng_task_id` of a flat row without an ID of its own is its position, which is not the shared
+        The `_ng_task_id` of a flat row without an ID of its own is derived from its prompt, which is not the shared
         `verifier_metadata.task_id`; joining on it would list every task as missing. A failure that names its task
         only in `_ng_task_id` cannot join the other run and is listed as masked.
         """

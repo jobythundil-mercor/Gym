@@ -36,7 +36,7 @@ from nemo_gym.core.failure_kinds import (
     PROVIDER_QUOTA_EXHAUSTED,
     QUOTA_RESET_REGEX,
 )
-from nemo_gym.data.task_materialization import TASK_ID_FIELDS
+from nemo_gym.data.task_materialization import DERIVED_TASK_ID_LENGTH, ROUTING_FIELDS, TASK_ID_FIELDS
 from nemo_gym.eval.recovery.markers import (
     ACCOUNTING_UNKNOWN_PREFIX,
     CANCELLED_FOLLOWUP_MARKER,
@@ -107,6 +107,8 @@ COLLECT_SCRIPT = (
     + "TASK_ID_FIELDS = "
     + repr(TASK_ID_FIELDS)
     + "\n"
+    + f"DERIVED_TASK_ID_LENGTH = {DERIVED_TASK_ID_LENGTH!r}\n"
+    + f"ROUTING_FIELDS = {ROUTING_FIELDS!r}\n"
     + f"UNOBSERVED_CLAIM_REASON = {UNOBSERVED_CLAIM_REASON!r}\n"
     + f"EPISODE_DEADLINE_REASON = {EPISODE_DEADLINE_REASON!r}\n"
     + f"UNREADABLE_CLAIM_REASON = {UNREADABLE_CLAIM_REASON!r}\n"
@@ -854,7 +856,18 @@ def rows(name, skip=0):
                 if isinstance(identity, dict) and all(isinstance(identity.get(k), str) and identity[k] for k in ("task_id", "rollout_id")):
                     task_id = identity["task_id"]
                 else:
-                    task_id = next((r[k] for k in TASK_ID_FIELDS if r.get(k) is not None), r.get("_ng_task_index"))
+                    # flat_row_task_id's rule, which this script cannot import: the row's own id; outside a taskset,
+                    # its position; else a hash of its prompt, or of its task fields, as the trajectory names it.
+                    task_id = next((str(r[k]) for k in TASK_ID_FIELDS if r.get(k) is not None), None)
+                    if not task_id and "_ng_taskset" not in r and r.get("_ng_task_index") is not None:
+                        task_id = str(r["_ng_task_index"])
+                    if not task_id:
+                        params = r.get("responses_create_params")
+                        named = params.get("input") if isinstance(params, dict) else None
+                        if not named:
+                            named = {k: v for k, v in r.items() if k not in ROUTING_FIELDS and not k.startswith("_ng_")}
+                        canonical = json.dumps(named, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                        task_id = hashlib.sha256(canonical.encode()).hexdigest()[:DERIVED_TASK_ID_LENGTH] if named else None
                 # Only the scalar task identity leaves the host; dataset content stays in the saved input.
                 selected["_ng_collected_task_id"] = str(task_id) if type(task_id) in (str, int) else None
             # Operation evidence only: prompts, answers, conversations and model payloads stay on the run host.

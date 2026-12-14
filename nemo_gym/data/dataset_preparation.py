@@ -73,7 +73,7 @@ from nemo_gym.data.task_data import (
     find_server_dir,
     load_task_data_schema,
 )
-from nemo_gym.data.task_materialization import materialize_task, require_row_in_taskset
+from nemo_gym.data.task_materialization import TaskIdCheck, materialize_task, require_row_in_taskset
 from nemo_gym.server_runtime.base_resources_server import BaseRunRequest
 
 
@@ -1310,10 +1310,16 @@ This could be due to a change in how metrics are calculated, leading to outdated
         *,
         output_dir: Path,
         routed_tasksets: Collection[str] = (),
+        task_id_check: str = "warn",
     ) -> List[Path]:
+        """Prepare each dataset of ``type`` for collation and return the prepared files, in order.
+
+        Every row of a dataset that declares a taskset must have a task ID that names one task in that taskset
+        (``TaskIdCheck``). ``task_id_check`` is ``error`` to refuse the collation when one does not, else ``warn``.
+        """
         paths_to_collate = []
         used_prepare_paths: set[Path] = set()
-        source_task_index = -1
+        task_ids = TaskIdCheck()
         for c in server_instance_configs:
             for d in c.datasets:
                 if d.type != type:
@@ -1375,8 +1381,6 @@ This could be due to a change in how metrics are calculated, leading to outdated
                         # never resolves to an instance. Every other row is stamped with the declaring instance.
                         if not (is_materialized_task_row(row) and _own_task_source(row)):
                             row[TASK_SOURCE_KEY_NAME] = c.name
-                        if row_index % d.num_repeats == 0:
-                            source_task_index += 1
                         # Validate flat rows before conversion, which would hide misplaced fields.
                         # Count each source row once, using its original JSONL line index.
                         if validator is not None and row_index % d.num_repeats == 0:
@@ -1402,12 +1406,19 @@ This could be due to a change in how metrics are calculated, leading to outdated
                                 )
                                 if key in row
                             }
-                            row = materialize_task(row, taskset=d.taskset, task_index=source_task_index)
+                            try:
+                                row = materialize_task(row, taskset=d.taskset)
+                            except ValueError as error:
+                                raise ValueError(f"{d.jsonl_fpath} row {row_index}: {error}") from error
                             row.update(identity)
                         elif d.taskset is not None:
                             # Without a route the taskset only names the tasks: the row stays flat and runs as one,
                             # and rollout collection copies this stamp onto its result.
                             row[TASKSET_STAMP_KEY_NAME] = d.taskset
+                        if d.taskset is not None and row_index % d.num_repeats == 0:
+                            task_ids.add(
+                                row, taskset=d.taskset, source=str(d.jsonl_fpath), line=row_index // d.num_repeats + 1
+                            )
                         target.write(f"{json.dumps(row)}\n")
 
                 if validator is not None and (not validator.report.clean or validator.report.unknown_keys):
@@ -1425,6 +1436,11 @@ This could be due to a change in how metrics are calculated, leading to outdated
                     )
                 paths_to_collate.append(prepare_path)
 
+        report = task_ids.report()
+        if report is not None:
+            if task_id_check == "error":
+                raise ValueError(f"[task IDs] {type} datasets:\n{report}")
+            warnings.warn(f"[task IDs] {type} datasets:\n{report}", stacklevel=2)
         return paths_to_collate
 
     def collate_samples(
@@ -1480,6 +1496,8 @@ This could be due to a change in how metrics are calculated, leading to outdated
                 num_repeats=config.num_repeats,
                 output_dir=parent / "prepared" / type,
                 routed_tasksets=config.environment_server_routes.keys(),
+                # The PR gate refuses task IDs that do not name one task; preparing data elsewhere warns.
+                task_id_check="error" if config.mode == "example_validation" else "warn",
             )
             collated_fpath = parent / f"{type}.jsonl"
             with open(collated_fpath, "wb") as outfile:
