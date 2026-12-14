@@ -32,6 +32,7 @@ from nemo_gym.eval.rollout_compare.join import (
     detect_task_key,
     group_by_task,
     has_keyed_rows,
+    key_besides_ng_task_id,
     tasksets_of,
 )
 from nemo_gym.eval.rollout_compare.rows import mask_reason, summarize_side
@@ -58,6 +59,13 @@ def compare_rollouts(
         # every row is listed as a masked unknown).
         old_key = detect_task_key(old_rows) if has_keyed_rows(old_rows) else None
         new_key = detect_task_key(new_rows) if has_keyed_rows(new_rows) else None
+        # When only one side is keyed by `_ng_task_id`, that side is joined on the field it shares with the other
+        # instead, if it has one: a run whose flat rows carry no `_ng_task_id` then joins as it did before.
+        ng_task_id = TASK_KEY_CANDIDATES[0]
+        if old_key == ng_task_id and new_key not in (None, ng_task_id):
+            old_key = key_besides_ng_task_id(old_rows) or old_key
+        elif new_key == ng_task_id and old_key not in (None, ng_task_id):
+            new_key = key_besides_ng_task_id(new_rows) or new_key
         old_key = old_key or new_key or TASK_KEY_CANDIDATES[0]
         new_key = new_key or old_key
     # A side spanning several tasksets may repeat a task id, so on that side the taskset becomes part of the key

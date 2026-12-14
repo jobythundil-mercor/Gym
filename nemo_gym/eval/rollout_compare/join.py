@@ -38,13 +38,13 @@ def _lookup(row: dict[str, Any], dotted: str) -> Any:
     return value
 
 
-def _has_any_key(row: dict[str, Any]) -> bool:
-    return any(_lookup(row, candidate) is not None for candidate in TASK_KEY_CANDIDATES)
+def _has_any_key(row: dict[str, Any], candidates: tuple[str, ...] = TASK_KEY_CANDIDATES) -> bool:
+    return any(_lookup(row, candidate) is not None for candidate in candidates)
 
 
-def _names_a_task(row: dict[str, Any]) -> bool:
+def _names_a_task(row: dict[str, Any], candidates: tuple[str, ...] = TASK_KEY_CANDIDATES) -> bool:
     """Whether a row has a say in key detection: a sidecar failure that names no task at all does not."""
-    return not (row.get(SIDECAR_FLAG) and not _has_any_key(row))
+    return not (row.get(SIDECAR_FLAG) and not _has_any_key(row, candidates))
 
 
 def has_keyed_rows(rows: list[dict[str, Any]]) -> bool:
@@ -53,16 +53,30 @@ def has_keyed_rows(rows: list[dict[str, Any]]) -> bool:
     return any(_names_a_task(row) for row in rows)
 
 
-def detect_task_key(rows: list[dict[str, Any]]) -> str:
-    """The first candidate field every row carries. Sidecar failure rows that name no task at all are left out
+def detect_task_key(rows: list[dict[str, Any]], candidates: tuple[str, ...] = TASK_KEY_CANDIDATES) -> str:
+    """The first of `candidates` every row carries. Sidecar failure rows that name no task at all are left out
     of the vote; they cannot be joined and are listed as masked under an `unknown (<side>) #<n>` label."""
-    voters = [row for row in rows if _names_a_task(row)]
-    for candidate in TASK_KEY_CANDIDATES:
+    voters = [row for row in rows if _names_a_task(row, candidates)]
+    for candidate in candidates:
         if voters and all(_lookup(row, candidate) is not None for row in voters):
             return candidate
-    raise CompareInputError(
-        "no task id field found; rows carry none of " + ", ".join(TASK_KEY_CANDIDATES) + " (use --key)"
-    )
+    raise CompareInputError("no task id field found; rows carry none of " + ", ".join(candidates) + " (use --key)")
+
+
+def key_besides_ng_task_id(rows: list[dict[str, Any]]) -> Optional[str]:
+    """The key `rows` would be joined on if they carried no `_ng_task_id`, or None when they carry no other.
+
+    For a side compared with one whose rows do not carry `_ng_task_id` (a run recorded before flat rows carried it,
+    or one from a dataset that declares no taskset): joining both on the field they share keeps such a comparison
+    as it was. Sidecar failures that name their task only in `_ng_task_id` do not vote.
+    """
+    others = TASK_KEY_CANDIDATES[1:]
+    if not any(_names_a_task(row, others) for row in rows):
+        return None
+    try:
+        return detect_task_key(rows, others)
+    except CompareInputError:
+        return None
 
 
 def _task_identity(row: dict[str, Any], key: str) -> tuple[Optional[str], str]:

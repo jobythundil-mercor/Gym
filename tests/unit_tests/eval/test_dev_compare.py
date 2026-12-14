@@ -298,6 +298,60 @@ class TestTaskKey:
         with pytest.raises(CompareInputError, match="row has no 'nope' field"):
             compare_rollouts([old_row("t", 1.0)], [new_row("t", 1.0)], key="nope")
 
+    def test_a_run_without_ng_task_id_joins_on_the_key_both_runs_carry(self) -> None:
+        """Flat rows that name their task in `_ng_task_id` still join a run whose rows do not, on their shared field.
+
+        The `_ng_task_id` of a flat row without an ID of its own is its position, which is not the shared
+        `verifier_metadata.task_id`; joining on it would list every task as missing. A failure that names its task
+        only in `_ng_task_id` cannot join the other run and is listed as masked.
+        """
+        old = [
+            {"verifier_metadata": {"task_id": "alpha"}, "reward": 1.0},
+            {"verifier_metadata": {"task_id": "beta"}, "reward": 0.0},
+        ]
+        new = [
+            {
+                "_ng_task_id": {"taskset": "math", "task_id": "0"},
+                "verifier_metadata": {"task_id": "alpha"},
+                "reward": 0.0,
+            },
+            {
+                "_ng_task_id": {"taskset": "math", "task_id": "1"},
+                "verifier_metadata": {"task_id": "beta"},
+                "reward": 0.0,
+            },
+            {"_ng_task_id": {"taskset": "math", "task_id": "2"}, "_ng_compare_sidecar": True, "reward": None},
+        ]
+
+        result = compare_rollouts(old, new)
+
+        assert result.old_key == result.new_key == "verifier_metadata.task_id"
+        assert {task.task: task.category for task in result.tasks} == {
+            "alpha": "flipped",
+            "beta": "identical",
+            "unknown (new) #1": "masked",
+        }
+
+    def test_two_runs_with_ng_task_id_join_on_it(self) -> None:
+        """When both runs carry `_ng_task_id`, it is the key, even where another field is shared."""
+        rows = [
+            {
+                "_ng_task_id": {"taskset": "math", "task_id": "p-1"},
+                "verifier_metadata": {"task_id": "x"},
+                "reward": 1.0,
+            },
+            {
+                "_ng_task_id": {"taskset": "math", "task_id": "p-2"},
+                "verifier_metadata": {"task_id": "x"},
+                "reward": 1.0,
+            },
+        ]
+
+        result = compare_rollouts(rows, rows)
+
+        assert result.old_key == result.new_key == "_ng_task_id"
+        assert sorted(task.task for task in result.tasks) == ["p-1", "p-2"]
+
     def test_string_ng_task_id_is_accepted(self) -> None:
         result = compare_rollouts([old_row("t", 1.0)], [new_row("t", 1.0, _ng_task_id="t")])
         assert result.counts()["identical"] == 1
